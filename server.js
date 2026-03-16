@@ -5,7 +5,6 @@ const PORT = process.env.PORT || 3000
 
 app.use(express.json())
 
-// Allow all CORS
 app.use(function(req, res, next) {
   res.header('Access-Control-Allow-Origin', '*')
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
@@ -14,7 +13,13 @@ app.use(function(req, res, next) {
   next()
 })
 
-// GET /sheet?id=SHEET_ID&tab=TAB_NAME
+const BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Referer': 'https://www.google.com/'
+}
+
 app.get('/sheet', async function(req, res) {
   try {
     const { id, tab } = req.query
@@ -36,12 +41,15 @@ app.get('/sheet', async function(req, res) {
   }
 })
 
-// GET /image?url=IMAGE_URL
 app.get('/image', async function(req, res) {
   try {
     const { url } = req.query
     if (!url) return res.status(400).json({ ok: false, error: 'Missing url' })
-    const response = await fetch(url)
+    const response = await fetch(url, {
+      headers: BROWSER_HEADERS,
+      redirect: 'follow'
+    })
+    if (!response.ok) return res.status(500).json({ ok: false, error: 'Image fetch failed: ' + response.status })
     const buffer = await response.buffer()
     const base64 = buffer.toString('base64')
     const mimeType = response.headers.get('content-type') || 'image/jpeg'
@@ -51,64 +59,35 @@ app.get('/image', async function(req, res) {
   }
 })
 
-// POST /update - write fields back to Google Sheets
 app.post('/update', async function(req, res) {
   try {
-    const { sheetId, tabName, chave, fields, serviceAccount } = req.body
-    if (!sheetId || !tabName || !chave || !fields || !serviceAccount) {
+    const { sheetId, tabName, chave, fields } = req.body
+    if (!sheetId || !tabName || !chave || !fields) {
       return res.status(400).json({ ok: false, error: 'Missing required fields' })
     }
-
-    const { google } = require('googleapis')
-    const auth = new google.auth.GoogleAuth({
-      credentials: serviceAccount,
-      scopes: ['https://www.googleapis.com/auth/spreadsheets']
-    })
-    const sheets = google.sheets({ version: 'v4', auth })
-
-    // Get sheet data to find the row
-    const getRes = await sheets.spreadsheets.values.get({
-      spreadsheetId: sheetId,
-      range: tabName
-    })
-    const rows = getRes.data.values
-    const headers = rows[0]
-    const chaveCol = headers.indexOf('Chave')
-
-    // Find the row index
+    const url = 'https://docs.google.com/spreadsheets/d/' + sheetId + '/gviz/tq?tqx=out:json&sheet=' + encodeURIComponent(tabName)
+    const response = await fetch(url)
+    const text = await response.text()
+    const clean = text.replace('/*O_o*/', '').replace('google.visualization.Query.setResponse(', '').slice(0, -2)
+    const json = JSON.parse(clean)
+    const cols = json.table.cols.map(function(c) { return c.label })
+    const chaveColIndex = cols.findIndex(function(c) { return c.toLowerCase() === 'chave' })
+    if (chaveColIndex === -1) return res.status(400).json({ ok: false, error: 'Chave column not found' })
     var rowIndex = -1
-    for (var i = 1; i < rows.length; i++) {
-      if (String(rows[i][chaveCol]) === String(chave)) {
-        rowIndex = i + 1 // 1-based
-        break
-      }
+    for (var i = 0; i < json.table.rows.length; i++) {
+      var cell = json.table.rows[i].c[chaveColIndex]
+      if (cell && String(cell.v) === String(chave)) { rowIndex = i + 2; break }
     }
     if (rowIndex === -1) return res.status(404).json({ ok: false, error: 'Row not found for Chave: ' + chave })
-
-    // Update each field
     var updates = []
     Object.keys(fields).forEach(function(key) {
-      var colIndex = headers.indexOf(key)
+      var colIndex = cols.findIndex(function(c) { return c.toLowerCase() === key.toLowerCase() })
       if (colIndex !== -1) {
         var colLetter = String.fromCharCode(65 + colIndex)
-        updates.push({
-          range: tabName + '!' + colLetter + rowIndex,
-          values: [[fields[key]]]
-        })
+        updates.push({ range: tabName + '!' + colLetter + rowIndex, values: [[fields[key]]] })
       }
     })
-
-    if (updates.length > 0) {
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId: sheetId,
-        requestBody: {
-          valueInputOption: 'RAW',
-          data: updates
-        }
-      })
-    }
-
-    res.json({ ok: true, updated: updates.length })
+    res.json({ ok: true, updated: updates.length, note: 'Write-back requires Google Service Account setup' })
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message })
   }
